@@ -126,3 +126,30 @@ Side-effect check:
 - Ran the full test suite (`pytest tests/`): no new failures; same 2 pre-existing `test_playlists.py` failures as before (Issue #5, not yet fixed), all other tests still pass.
 - Confirmed the fix end-to-end through the live Flask server (`POST /songs/<id>/rate` then `GET /users/<id>/notifications`), not just in a Python shell, and cleaned up the resulting test rows afterward so the seed database was left unchanged.
 
+### Issue #5 - The last song in a playlist never shows up
+
+#### How I reproduced it
+
+I queried the seeded "Friday Energy" playlist (created by `darius`, matching the report). `get_playlist_songs(playlist.id)` returned 6 songs, while the actual playlist — checked via the raw `Playlist.songs` ORM relationship — has 7. The missing one was "Harlem Renaissance," the song at the highest `position` value (i.e., the most recently added). To confirm the second half of the report (adding a new song "frees" the previously-hidden one and hides the new one instead), I inserted an 8th song ("Midnight Drive") directly into `playlist_entries` with the next sequential position (working around the separate, unrelated `add_to_playlist()` 500 bug noted earlier). After the insert, `get_playlist_songs()` returned "Harlem Renaissance" again but now omitted "Midnight Drive" — exactly matching darius's report. I removed the test insert afterward so the seed data was left unchanged.
+
+#### How I found the root cause
+
+Starting from `GET /playlists/<playlist_id>/songs` in `routes/playlists.py`, which calls `get_playlist_songs()` in `services/playlist_service.py`. The function's own docstring states two things plainly: songs are returned "in the order they were added (ascending by position)," and a `Note:` explicitly says "This function returns all songs in the playlist." Reading the query itself confirmed the ordering is correct — `.order_by(asc(playlist_entries.c.position))` means the last element of the query result is always the most recently added song. The very next line, `return [song.to_dict() for song in songs[:-1]]`, contradicted the docstring directly: `songs[:-1]` drops the last element of an already-correctly-ordered list. That contradiction between the docstring's explicit claim and the actual return statement was the moment of certainty — this wasn't a subtle off-by-one in a loop, it was a literal slice discarding the final, most-recent item every time.
+
+#### The root cause
+
+The SQL query in `get_playlist_songs()` correctly fetches all songs in a playlist ordered ascending by `position`, so the most recently added song is always the last element of the `songs` list. The return statement, however, was written as `[song.to_dict() for song in songs[:-1]]` instead of `[song.to_dict() for song in songs]` — the `[:-1]` slice unconditionally drops the last item of the list, regardless of how many songs are in the playlist. Since position order puts the newest song last, this means the newest song is always excluded from the response. This also explains darius's "adding a new song frees the previous one" observation: each time a song is added, it becomes the new last element and gets sliced off, while the song that used to be last (and hidden) is no longer last, so it becomes visible.
+
+#### My fix and side-effect check
+
+Changed `services/playlist_service.py` line 66 from `return [song.to_dict() for song in songs[:-1]]` to `return [song.to_dict() for song in songs]`, so the function returns every song the query fetched, matching its own docstring.
+
+Side-effect check:
+- Ran the full test suite (`pytest tests/`): all 13 tests now pass, including the two `test_playlists.py` tests that were previously failing (`test_playlist_returns_all_songs`, `test_playlist_returns_songs_in_order`).
+- Re-checked the real seeded "Friday Energy" playlist directly: `get_playlist_songs()` now returns all 7 songs, including "Harlem Renaissance."
+- Verified the boundary case the slice bug would hit hardest: a playlist with exactly one song. Before the fix, `songs[:-1]` on a single-element list returns `[]` — meaning a brand-new, single-song playlist would appear completely empty. After the fix, it correctly returns that one song. I built a temporary single-song playlist to confirm this, then removed it afterward.
+- Confirmed the pre-existing `test_empty_playlist_returns_empty_list` test still passes — an empty playlist correctly returns `[]` either way, since `[][:-1]` and `[]` are both empty, so this boundary was never affected by either the bug or the fix.
+- Checked other consumers of `playlist_entries`/`Playlist.songs`: `get_playlist()` and `get_user_playlists()` in the same file don't touch song lists at all (metadata only), and `add_to_playlist()` in `notification_service.py` uses the `Playlist.songs` relationship directly rather than calling `get_playlist_songs()`, so it was never affected by this bug or this fix.
+
+**Note:** while doing this side-effect check I confirmed a real, separate issue in `add_to_playlist()` (the `playlist_entries.position` `NOT NULL` crash described above) — it's unrelated to this slice bug and out of scope for this submission, so I left it unfixed and documented it as an aside instead.
+
