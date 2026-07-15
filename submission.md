@@ -101,3 +101,28 @@ Side-effect check:
 - Manually verified boundary behavior on both sides of the fix: Sunday→Monday still increments correctly (unaffected by the fix, confirms Monday was never broken), Friday→Sunday (skipping Saturday) still correctly resets to 1 (the `else` branch is untouched by this fix), and listening twice on the same Sunday still correctly makes no change (the `days_since_last == 0` branch is untouched).
 - Grepped the codebase for other consumers of `listening_streak`/`weekday` — only `streak_service.py`, `models.py` (column definition), `seed_data.py` (initial values), and the tests reference it, so no other feature depends on the old behavior.
 
+### Issue #4 - I got notified when a friend added my song to a playlist but not when they rated it
+
+#### How I reproduced it
+
+Using seeded users `simone` (who shared "Crown Heights Anthem") and `nova` (her friend), I called `get_notifications(simone.id)` to confirm a baseline of 0 notifications, then called `rate_song(nova.id, simone_song.id, 5)` directly and checked `get_notifications(simone.id)` again — still 0 notifications, even though the `Rating` row itself saved successfully. As a control, I called `add_to_playlist()` with the same pair of users and confirmed that path *does* create a notification for simone, proving the notification pipeline works correctly in general and that the rating path specifically never triggers it. I rolled back all test mutations afterward. I later re-verified the same behavior live, through the actual HTTP endpoints (`POST /songs/<id>/rate` then `GET /users/<id>/notifications`), using kenji rating darius's song "Block Party" — cleaning up the resulting test rows afterward so the seed data was left unchanged.
+
+#### How I found the root cause
+
+Starting from `POST /songs/<song_id>/rate` in `routes/songs.py`, which calls `rate_song()` in `services/notification_service.py`. Since Issue #4's working half (playlist-add notifications) lives in the same file, I read `add_to_playlist()` first as the known-good pattern: it performs its primary action (adding the song to the playlist), then ends with an explicit block — `if song.shared_by != added_by_user_id: create_notification(...)` — that notifies the original sharer. I then read `rate_song()` top to bottom: it validates the score, loads the song and rater, saves or updates the `Rating`, commits, and returns. There is no equivalent block afterward at all — no `create_notification` call anywhere in the function. Comparing the two functions line-by-line (as the project hint suggested) made it clear this wasn't a broken condition to fix, but an entire step that was never written.
+
+#### The root cause
+
+`rate_song()` in `services/notification_service.py` persists the `Rating` record and returns, but never calls `create_notification()`. This is structurally different from `add_to_playlist()`, which performs its primary action *and* separately notifies the song's original sharer afterward. The rating feature was implemented without the second half of that pattern — there's no missing `if`, no wrong comparison, the notification-creation call is simply absent. That's why ratings save successfully (visible on the song) while silently producing zero notifications for anyone.
+
+#### My fix and side-effect check
+
+Added a notification block at the end of `rate_song()`, in `services/notification_service.py`, mirroring `add_to_playlist()`'s exact pattern: `if song.shared_by != user_id: create_notification(user_id=song.shared_by, notification_type="song_rated", body=f"{rater.username} rated your song '{song.title}' {score} stars.")`. This only fires when the rater isn't the song's original sharer, consistent with the existing playlist-add guard.
+
+Side-effect check:
+- Verified cross-user rating now produces exactly one new notification with the expected body text.
+- Verified self-rating (a user rating their own shared song) produces **no** notification, matching the existing self-guard behavior in `add_to_playlist()`.
+- Verified that updating an existing rating (rating the same song again) still fires a new notification each time, consistent with how `add_to_playlist()` behaves on repeat calls (its notification block isn't gated on whether the song was newly added).
+- Ran the full test suite (`pytest tests/`): no new failures; same 2 pre-existing `test_playlists.py` failures as before (Issue #5, not yet fixed), all other tests still pass.
+- Confirmed the fix end-to-end through the live Flask server (`POST /songs/<id>/rate` then `GET /users/<id>/notifications`), not just in a Python shell, and cleaned up the resulting test rows afterward so the seed database was left unchanged.
+
