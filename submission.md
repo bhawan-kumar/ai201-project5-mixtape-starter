@@ -2,7 +2,35 @@
 
 ## AI Usage
 
-I set up the repository locally and used AI to help understand the assignment requirements, Windows PowerShell setup steps, and the overall structure of the Mixtape codebase. During Milestone 1, I used AI as a guide for codebase orientation, not for making code changes. I went through the main files individually, including the README, app setup, models, routes, and services, and used AI to help interpret what each file was responsible for and how the pieces connected. I verified the setup myself by running the Flask app locally.
+I set up the repository locally, created the `bugfix/mixtape` branch, seeded the database, and ran the Flask app on my machine. I used AI as a support tool during the project to help me understand the assignment requirements, organize the Windows PowerShell setup steps, and guide my codebase orientation. I stayed in control of the debugging process by reading the files myself, deciding which issues to investigate, reproducing the bugs before fixing them, and running the git commands manually.
+
+### Codebase navigation
+
+During Milestone 1, I went through the main files individually, including `README.md`, `app.py`, `models.py`, the route files, and the service files. I used AI to help explain what each file was responsible for and how the pieces of the application connected. After that, I wrote my codebase map based on my own review of the files. The main pattern I noticed was that routes handle request/response behavior, while the service files contain most of the business logic where the bugs are likely to be.
+
+### Reproduction and investigation
+
+During Milestone 2, I tried to reproduce the reported issues before making any code changes. I tested the bugs by calling service functions directly in a Python shell and, where useful, by using the live Flask endpoints. For the streak issue, I controlled the dates manually because the reported behavior depended on a Saturday-to-Sunday transition.
+
+While investigating Issue #3, I found that the visible duplicate-search bug did not reproduce in this environment. The underlying join query looked suspicious, and a raw SQL check showed duplicate database rows could be produced, but the actual SQLAlchemy result returned to the app was deduplicated by primary key. Because I could not reproduce the user-visible symptom reliably, I decided not to use Issue #3 as one of my final fixed bugs and chose another issue instead.
+
+For the issues I did fix, I collected reproduction evidence and included it in each root cause analysis entry. I made sure each RCA explains how I reproduced the bug, what files I inspected, what specific code caused the problem, and how I verified the fix afterward.
+
+### Debugging and verification
+
+During Milestone 3, I traced each selected issue from the route layer into the service layer instead of guessing at the fix. For Issue #1, I compared the listening streak behavior against the date logic in the streak service. For Issue #4, I compared the working playlist notification path against the rating path and saw that rating a song saved the rating but never created a notification. For Issue #5, I traced the playlist songs endpoint into the playlist service and found that the query loaded the songs correctly, but the return statement removed the final item from the list.
+
+I used AI to help explain suspicious code and reason about edge cases, but I verified the conclusions myself by reading the code, reproducing the behavior, running the app or service functions, and checking the results after each fix.
+
+### Places I had to verify carefully
+
+One important thing I caught during testing was that calling service functions directly could leave changes in the seeded database because some service functions commit internally. I checked the database state instead of assuming rollback had undone everything, then cleaned up test data when needed.
+
+Another issue I noticed during verification was that the Flask development server sometimes still had old code loaded in memory. When a fix worked in the Python shell but not through the HTTP endpoint, I restarted the server before testing again. This helped confirm whether the problem was the code or just the running server state.
+
+Screenshot:
+
+![alt text](image.png)
 
 ## Codebase Map
 
@@ -152,4 +180,5 @@ Side-effect check:
 - Checked other consumers of `playlist_entries`/`Playlist.songs`: `get_playlist()` and `get_user_playlists()` in the same file don't touch song lists at all (metadata only), and `add_to_playlist()` in `notification_service.py` uses the `Playlist.songs` relationship directly rather than calling `get_playlist_songs()`, so it was never affected by this bug or this fix.
 
 **Note:** while doing this side-effect check I confirmed a real, separate issue in `add_to_playlist()` (the `playlist_entries.position` `NOT NULL` crash described above) — it's unrelated to this slice bug and out of scope for this submission, so I left it unfixed and documented it as an aside instead.
+
 
